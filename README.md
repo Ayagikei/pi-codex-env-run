@@ -90,6 +90,12 @@ preserved. Writes target `environment.toml` by default; pass `file` to
 target another `.toml` in the same directory. Always run `validate` after
 mutations to confirm the file is still valid.
 
+## Pilo RPC panel
+
+When Pilo starts pi with `PILO_RPC_UI=1` in RPC mode, this extension publishes a `pilo-run-env` widget and `/pilo-run-env` control command. Pilo shows configured actions, their exact commands and working directories, live output, and a Stop button. The panel only runs existing actions; it does not edit TOML files or call a model.
+
+The bridge reloads action files and checks both action ID and displayed command before execution. It rejects stale selections and duplicate runs instead of executing a client-supplied shell command. Stopping terminates the process group, including child processes. Outside this opt-in RPC mode, the terminal workflow is unchanged. Reload existing sessions after updating the extension.
+
 ## Requirements
 
 - pi with extension support (the `@earendil-works/pi-coding-agent` runtime)

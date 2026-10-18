@@ -77,6 +77,12 @@ bun test
 顺序与格式都保持不变。默认写入 `environment.toml`；传 `file` 可指定同目录下
 的另一个 `.toml`。变更后务必运行 `validate` 确认文件仍然有效。
 
+## Pilo 图形运行面板
+
+Pilo 以 `PILO_RPC_UI=1` 启动 RPC 模式的 pi 时，插件发布 `pilo-run-env` widget 和 `/pilo-run-env` 控制命令。Pilo 展示配置中的动作、完整命令、执行目录、实时输出和停止按钮。面板只运行已有动作，不编辑 TOML、不调用模型。
+
+运行前会重新读取配置，并核对动作 ID 和用户看到的完整命令。配置变更或已有动作仍在运行时会拒绝请求，不执行客户端传入的任意 shell 命令。停止会终止整个进程组，包括子进程。未开启此 RPC 模式时，终端使用方式不变；更新插件后请重新加载既有会话。
+
 ## 环境要求
 
 - 支持扩展的 pi（`@earendil-works/pi-coding-agent` 运行时）

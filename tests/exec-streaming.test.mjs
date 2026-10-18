@@ -53,6 +53,27 @@ test("SIGKILL escalation stops a command that ignores SIGTERM", async () => {
 	assert.equal(result.killed, true);
 	assert.ok(Date.now() - startedAt >= 4500, "should escalate to SIGKILL after the 5s grace");
 });
+test("abort stops the command's descendants, not just the parent shell", async () => {
+	const controller = new AbortController();
+	let child;
+	try {
+		await execStreaming(`node -e 'setInterval(() => {}, 1000)' & echo $!; wait`, process.cwd(), controller.signal, (tail) => {
+			child = Number(tail.trim().split("\n")[0]);
+			controller.abort();
+		});
+		assert.ok(child > 0);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.throws(() => process.kill(child, 0), /ESRCH/);
+	} finally { if (child) { try { process.kill(child, "SIGKILL"); } catch {} } }
+});
+
+test("a pre-aborted action never starts its command", async () => {
+	const controller = new AbortController();
+	controller.abort();
+	const result = await execStreaming("echo should-not-run", process.cwd(), controller.signal);
+	assert.equal(result.output, "");
+	assert.equal(result.killed, true);
+});
 
 test("resolves promptly when a detached descendant holds the output pipe", async () => {
 	// The script backgrounds a child that keeps stdout open and then exits.

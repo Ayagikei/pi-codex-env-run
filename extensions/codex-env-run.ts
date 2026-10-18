@@ -31,6 +31,7 @@ import {
 } from "../src/parser.ts";
 import { execStreaming, formatDuration } from "../src/exec-streaming.ts";
 import { Text } from "@earendil-works/pi-tui";
+import { PILO_RUN_WIDGET, piloActions, parsePiloControl, resolvePiloAction, type PiloRunState } from "../src/pilo-bridge.ts";
 
 /** Widget status refresh interval while an action is running. */
 const HEARTBEAT_MS = 1_000;
@@ -98,6 +99,27 @@ export default function (pi: ExtensionAPI) {
 		return { envDir, actions: envDir ? collectActions(envDir) : [] };
 	};
 
+	let piloState: PiloRunState = { version: 1, actions: [], run: null, error: null };
+	let piloGeneration = 0;
+	const piloEnabled = (ctx: ExtensionContext) => ctx.mode === "rpc" && process.env.PILO_RPC_UI === "1";
+	const publishPilo = (ctx: ExtensionContext) => {
+		if (!piloEnabled(ctx)) return;
+		try { ctx.ui.setWidget(PILO_RUN_WIDGET, [JSON.stringify(piloState)], { placement: "aboveEditor" }); } catch {}
+	};
+	const syncPilo = (ctx: ExtensionContext) => {
+		const { envDir, actions } = refresh(ctx);
+		piloState.actions = piloActions(envDir, actions);
+		publishPilo(ctx);
+	};
+	pi.on("session_start", (_event, ctx) => {
+		currentRun?.controller.abort();
+		currentRun = null;
+		piloGeneration++;
+		piloState = { version: 1, actions: [], run: null, error: null };
+		if (piloEnabled(ctx)) syncPilo(ctx);
+	});
+	pi.on("session_shutdown", () => { currentRun?.controller.abort(); piloGeneration++; });
+
 	const runAction = async (
 		action: EnvAction,
 		envDir: string,
@@ -105,82 +127,99 @@ export default function (pi: ExtensionAPI) {
 		notify?: (msg: string, type: "info" | "warning" | "error") => void,
 		onUpdate?: (tail: string, elapsedMs: number) => void,
 		onHeartbeat?: (elapsed: string, lastLine: string) => void,
+		ctx?: ExtensionContext,
 	): Promise<{ output: string; code: number }> => {
-		const projectRoot = dirname(dirname(envDir)); // .codex/environments → project root
+		if (currentRun) throw new Error(`${currentRun.name} is still running — /stop-run first`);
+		const projectRoot = dirname(dirname(envDir));
 		const startedAt = Date.now();
-		notify?.(`▶ ${action.name}: ${action.command}\n  💡 /stop-run to abort`, "info");
-
-		// If no external signal (slash command path), create our own controller so
-		// /stop-run can abort the run.
-		const ownController = !signal ? new AbortController() : undefined;
-		if (ownController) {
-			signal = ownController.signal;
-			currentRun = { name: action.name, controller: ownController };
+		const controller = new AbortController();
+		const run = { name: action.name, controller };
+		currentRun = run;
+		const abort = () => controller.abort();
+		if (signal?.aborted) abort();
+		else signal?.addEventListener("abort", abort, { once: true });
+		const generation = piloGeneration;
+		const isPilo = ctx && piloEnabled(ctx);
+		const updatePilo = (values: Partial<NonNullable<PiloRunState["run"]>>) => {
+			if (!isPilo || generation !== piloGeneration) return;
+			if (piloState.run) Object.assign(piloState.run, values);
+			publishPilo(ctx);
+		};
+		if (isPilo) {
+			piloState.error = null;
+			piloState.run = { actionId: JSON.stringify([action.file, action.name]), name: action.name, command: action.command, cwd: projectRoot, status: "running", elapsedMs: 0, output: "" };
+			publishPilo(ctx);
 		}
-
+		notify?.(`▶ ${action.name}: ${action.command}\n  💡 /stop-run to abort`, "info");
 		let lastLine = "";
 		let lastOutputAt = Date.now();
 		const forwardUpdate = (tail: string, elapsedMs: number) => {
 			lastOutputAt = Date.now();
-			if (tail) {
-				const lines = tail.trimEnd().split("\n");
-				lastLine = lines[lines.length - 1].slice(0, 120);
-			}
+			if (tail) lastLine = tail.trimEnd().split("\n").at(-1)!.slice(0, 120);
 			onUpdate?.(tail, elapsedMs);
+			updatePilo({ elapsedMs, ...(tail ? { output: tail } : {}) });
 		};
-		// Long-running actions: keep a live status line (elapsed time + latest
-		// output line) and, when output is silent, ping the tool row too. With
-		// onHeartbeat the status goes to a fixed widget instead of notify spam.
-		// First tick runs immediately so the status shows at 0s, not after the
-		// first interval.
 		let tickCount = 0;
 		const tick = () => {
 			try {
 				tickCount++;
-				const elapsed = formatDuration(Date.now() - startedAt);
-				if (onHeartbeat) {
-					onHeartbeat(elapsed, lastLine);
-				} else if (tickCount % NOTIFY_HEARTBEAT_EVERY === 1) {
-					notify?.(`⏱ ${action.name}: running for ${elapsed}${lastLine ? ` · ${lastLine}` : ""}`, "info");
-				}
-				if (onUpdate && Date.now() - lastOutputAt > SILENT_UPDATE_MS) {
-					onUpdate("", Date.now() - startedAt);
-				}
-			} catch {
-				// ctx became stale after session replacement/reload; stop heartbeating.
-				if (heartbeat) clearInterval(heartbeat);
-			}
+				const elapsedMs = Date.now() - startedAt;
+				const elapsed = formatDuration(elapsedMs);
+				if (onHeartbeat) onHeartbeat(elapsed, lastLine);
+				else if (notify && tickCount % NOTIFY_HEARTBEAT_EVERY === 1) notify(`⏱ ${action.name}: running for ${elapsed}${lastLine ? ` · ${lastLine}` : ""}`, "info");
+				if (onUpdate && Date.now() - lastOutputAt > SILENT_UPDATE_MS) onUpdate("", elapsedMs);
+				updatePilo({ elapsedMs });
+			} catch { if (heartbeat) clearInterval(heartbeat); }
 		};
-		const heartbeat = notify || onUpdate || onHeartbeat
-			? (tick(), setInterval(tick, HEARTBEAT_MS))
-			: undefined;
+		const heartbeat = notify || onUpdate || onHeartbeat || isPilo ? setInterval(tick, HEARTBEAT_MS) : undefined;
+		tick();
 		try {
-			// Commands are shell strings; run them with bash in the project root,
-			// streaming the latest output instead of buffering until exit.
-			const result = await execStreaming(action.command, projectRoot, signal, notify || onUpdate ? forwardUpdate : undefined);
+			const result = await execStreaming(action.command, projectRoot, controller.signal, notify || onUpdate || isPilo ? forwardUpdate : undefined);
 			const duration = formatDuration(Date.now() - startedAt);
-			const status =
-				result.code === 0
-					? `done in ${duration}`
-					: `exit code ${result.code}${result.killed ? " (killed)" : ""} after ${duration}`;
-			// Failures usually hide their reason in the last output lines; attach a
-			// short tail so the completion notice says why it failed, not just the code.
-			const tail = result.output
-				.trimEnd()
-				.split("\n")
-				.slice(-5)
-				.map((l) => l.slice(0, 160))
-				.join("\n");
-			notify?.(
-				`${action.name}: ${status}${result.code !== 0 && tail ? `\n${tail}` : ""}`,
-				result.code === 0 ? "info" : "error",
-			);
+			const status = result.code === 0 ? `done in ${duration}` : `exit code ${result.code}${result.killed ? " (killed)" : ""} after ${duration}`;
+			const tail = result.output.trimEnd().split("\n").slice(-5).map((line) => line.slice(0, 160)).join("\n");
+			notify?.(`${action.name}: ${status}${result.code !== 0 && tail ? `\n${tail}` : ""}`, result.code === 0 ? "info" : "error");
+			updatePilo({ status: result.killed ? "stopped" : result.code === 0 ? "done" : "failed", code: result.code, output: result.output.slice(-4096), elapsedMs: Date.now() - startedAt });
 			return { output: result.output, code: result.code };
+		} catch (error) {
+			updatePilo({ status: "failed", output: String(error), code: 1 });
+			throw error;
 		} finally {
 			if (heartbeat) clearInterval(heartbeat);
-			if (ownController) currentRun = null;
+			signal?.removeEventListener("abort", abort);
+			if (currentRun === run) currentRun = null;
 		}
 	};
+
+	pi.registerCommand("pilo-run-env", {
+		description: "Pilo controls for existing environment actions (no model request)",
+		handler: async (payload, ctx) => {
+			if (!piloEnabled(ctx)) return;
+			try {
+				const control = parsePiloControl(payload);
+				piloState.error = null;
+				syncPilo(ctx);
+				if (control.operation === "sync") return;
+				if (control.operation === "stop") {
+					if (!currentRun) return;
+					currentRun.controller.abort();
+					if (piloState.run) piloState.run.status = "stopping";
+					publishPilo(ctx);
+					return;
+				}
+				const action = resolvePiloAction(control, piloState.actions);
+				const { envDir } = refresh(ctx);
+				if (!envDir) throw new Error("Environment directory no longer exists");
+				void runAction(action, envDir, undefined, undefined, undefined, undefined, ctx).catch((error) => {
+					piloState.error = String(error);
+					publishPilo(ctx);
+				});
+			} catch (error) {
+				piloState.error = String(error);
+				publishPilo(ctx);
+			}
+		},
+	});
 
 	// Slash command: /run <action> — always registered, degrades gracefully.
 	pi.registerCommand("run", {
@@ -247,6 +286,7 @@ export default function (pi: ExtensionAPI) {
 								`⏱ ${target.name}: running for ${elapsed}${lastLine ? ` · ${lastLine}` : ""}`,
 							])
 					: undefined,
+				ctx,
 			).finally(() => {
 				try { setWidget?.(undefined); } catch {}
 			});
@@ -356,7 +396,7 @@ export default function (pi: ExtensionAPI) {
 				const { output, code } = await runAction(current, envDir, signal ?? undefined, undefined, (tail, elapsedMs) => {
 					const text = [tail.trimEnd(), `⏱ ${formatDuration(elapsedMs)}`].filter(Boolean).join("\n");
 					onUpdate?.({ content: [{ type: "text", text }], details: {} });
-				});
+				}, undefined, toolCtx);
 				return {
 					content: [{ type: "text", text: output || "(no output)" }],
 					details: { action: params.action, exitCode: code, durationMs: Date.now() - startedAt },

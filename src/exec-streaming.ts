@@ -50,24 +50,30 @@ export function execStreaming(
 	signal?: AbortSignal,
 	onUpdate?: (tail: string, elapsedMs: number) => void,
 ): Promise<ExecStreamingResult> {
+	if (signal?.aborted) return Promise.resolve({ output: "", code: 1, killed: true });
 	return new Promise((resolve) => {
-		const child = spawn("bash", ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
-
+		// A shell action can own dev servers and pipelines. Stop its process group,
+		// otherwise killing bash alone leaves those descendants running.
+		const grouped = process.platform !== "win32";
+		const child = spawn("bash", ["-lc", command], { cwd, stdio: ["ignore", "pipe", "pipe"], detached: grouped });
+		const sendSignal = (kind: NodeJS.Signals) => {
+			try {
+				if (grouped && child.pid) process.kill(-child.pid, kind);
+				else child.kill(kind);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+			}
+		};
 		let killed = false;
 		const killProcess = () => {
 			if (killed) return;
 			killed = true;
-			child.kill("SIGTERM");
-			setTimeout(() => {
-				// child.killed is already true after the SIGTERM; only escalate if the
-				// process actually hasn't exited yet.
-				if (child.exitCode === null) child.kill("SIGKILL");
-			}, SIGKILL_AFTER_MS);
+			sendSignal("SIGTERM");
+			// The shell may exit before a descendant that ignores SIGTERM. Keep
+			// escalation alive independently, without holding up Pi shutdown.
+			setTimeout(() => { if (grouped || child.exitCode === null) sendSignal("SIGKILL"); }, SIGKILL_AFTER_MS).unref();
 		};
-		if (signal) {
-			if (signal.aborted) killProcess();
-			else signal.addEventListener("abort", killProcess, { once: true });
-		}
+		if (signal) signal.addEventListener("abort", killProcess, { once: true });
 
 		let all = "";
 		let tail = "";
